@@ -1,106 +1,77 @@
 import os
+import json
 import base64
+import ctypes
+import ctypes.wintypes
 import hashlib
-import sqlite3
 import calendar
 from datetime import date
 from decimal import Decimal
 import mysql.connector
 
-VAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_vault.db")
-_VAULT_SECRET = b"ProiectBD_UTCN_CUNBM_2026_SecureVault!"
+DPAPI_STORE_PATH = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ProiectBD_Finance", "conn.dpapi")
 
 
-def _protect_secret(plain_text):
-    if not plain_text:
-        return ""
-    raw = plain_text.encode("utf-8")
-    key_stream = hashlib.sha256(_VAULT_SECRET).digest()
-    xored = bytes(b ^ key_stream[i % len(key_stream)] for i, b in enumerate(raw))
-    return base64.urlsafe_b64encode(xored).decode("ascii")
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _unprotect_secret(token_text):
-    if not token_text:
-        return ""
-    xored = base64.urlsafe_b64decode(token_text.encode("ascii"))
-    key_stream = hashlib.sha256(_VAULT_SECRET).digest()
-    raw = bytes(b ^ key_stream[i % len(key_stream)] for i, b in enumerate(xored))
-    return raw.decode("utf-8")
-
-
-def _init_local_vault():
-    conn = sqlite3.connect(VAULT_PATH)
+def _dpapi_protect(plain_bytes):
+    blob_in = DATA_BLOB(len(plain_bytes), ctypes.create_string_buffer(plain_bytes, len(plain_bytes)))
+    blob_out = DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise RuntimeError("Windows DPAPI CryptProtectData failed")
     try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS server_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                host TEXT NOT NULL,
-                port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-                database_name TEXT NOT NULL,
-                db_user TEXT NOT NULL,
-                encrypted_password TEXT NOT NULL,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cur = conn.execute("SELECT COUNT(*) FROM server_config WHERE id = 1")
-        if cur.fetchone()[0] == 0:
-            conn.execute("""
-                INSERT INTO server_config (id, host, port, database_name, db_user, encrypted_password)
-                VALUES (1, ?, ?, ?, ?, ?)
-            """, ("localhost", 3306, "personal_finance", "app_user", _protect_secret("app_pass")))
-        conn.commit()
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        conn.close()
+        ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
 
-def load_vault_config():
-    _init_local_vault()
-    conn = sqlite3.connect(VAULT_PATH)
+def _dpapi_unprotect(cipher_bytes):
+    blob_in = DATA_BLOB(len(cipher_bytes), ctypes.create_string_buffer(cipher_bytes, len(cipher_bytes)))
+    blob_out = DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise RuntimeError("Windows DPAPI CryptUnprotectData failed")
     try:
-        row = conn.execute("""
-            SELECT host, port, database_name, db_user, encrypted_password
-            FROM server_config WHERE id = 1
-        """).fetchone()
-        return {
-            "host": row[0],
-            "port": int(row[1]),
-            "database": row[2],
-            "user": row[3],
-            "password": _unprotect_secret(row[4]),
-        }
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        conn.close()
+        ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
 
-DB_CONFIG = load_vault_config()
+def load_secure_config():
+    if os.path.exists(DPAPI_STORE_PATH):
+        try:
+            with open(DPAPI_STORE_PATH, "rb") as f:
+                raw_json = _dpapi_unprotect(base64.b64decode(f.read())).decode("utf-8")
+            return json.loads(raw_json)
+        except Exception:
+            pass
+    return {"host": "", "port": 3306, "database": "", "user": "", "password": ""}
+
+
+DB_CONFIG = load_secure_config()
+
+
+def is_configured():
+    return bool(DB_CONFIG.get("host") and DB_CONFIG.get("database") and DB_CONFIG.get("user"))
 
 
 def get_connection():
+    if not is_configured():
+        raise ConnectionError("Serverul MySQL nu este configurat. Apasă '⚙ Configurare Server MySQL'.")
     return mysql.connector.connect(**DB_CONFIG)
 
 
 def test_and_update_config(new_cfg):
-    # 1. Validăm conexiunea live la serverul MySQL înainte de a salva în SQLite
+    # 1. Validăm conexiunea live la serverul MySQL
     conn_mysql = mysql.connector.connect(**new_cfg)
     conn_mysql.close()
 
-    # 2. Salvăm atomic în baza de date locală SQLite cu parola criptată
-    _init_local_vault()
-    conn_sq = sqlite3.connect(VAULT_PATH)
-    try:
-        conn_sq.execute("""
-            UPDATE server_config
-            SET host = ?, port = ?, database_name = ?, db_user = ?,
-                encrypted_password = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = 1
-        """, (
-            new_cfg["host"], int(new_cfg["port"]), new_cfg["database"],
-            new_cfg["user"], _protect_secret(new_cfg["password"])
-        ))
-        conn_sq.commit()
-    finally:
-        conn_sq.close()
+    # 2. Criptăm configurația prin Windows DPAPI (legată exclusiv de contul curent Windows)
+    os.makedirs(os.path.dirname(DPAPI_STORE_PATH), exist_ok=True)
+    encrypted_blob = base64.b64encode(_dpapi_protect(json.dumps(new_cfg).encode("utf-8")))
+    with open(DPAPI_STORE_PATH, "wb") as f:
+        f.write(encrypted_blob)
 
     DB_CONFIG.update(new_cfg)
 
